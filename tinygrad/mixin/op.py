@@ -1428,6 +1428,70 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     ret = (indices.reshape(bs,c,1,-1)._one_hot_along_dim(prod(output_size), 2).where(self.reshape(bs,c,1,-1), 0)).sum(3)
     return ret.reshape(bs,c,*output_size)
 
+  def _adaptive_pool_windows(self, input_spatial:tuple[int, ...], output_spatial:tuple[int, ...], fill_value) -> Self:
+    # rearrange the trailing spatial dims into interleaved (output, window) pairs.
+    # output bin j along a spatial axis of length i covers [floor(i*j/o), ceil(i*(j+1)/o)), so
+    # neighboring bins may overlap; the shorter final bin is padded at the end up to the max window length.
+    nsp = len(input_spatial)
+    ret = self
+    for d, (i, o) in enumerate(zip(input_spatial, output_spatial)):
+      axis = ret.ndim - nsp + d
+      starts = [i*j//o for j in range(o)]
+      ends = [ceildiv(i*(j+1), o) for j in range(o)]
+      window_len = max(e-s for s, e in zip(starts, ends))
+      pieces = []
+      for s, e in zip(starts, ends):
+        piece = ret.shrink(tuple((s, e) if a == axis else None for a in range(ret.ndim)))
+        if (pad_after := window_len - (e - s)):
+          piece = piece.pad(tuple((0, pad_after) if a == axis else None for a in range(ret.ndim)), value=fill_value)
+        pieces.append(piece)
+      ret = pieces[0].stack(*pieces[1:], dim=axis)
+    return ret
+
+  def adaptive_max_pool(self, output_size:tuple[int, ...]|int, return_indices:bool=False) -> Self | tuple[Self, Self]:
+    """
+    Applies adaptive max pooling over the trailing spatial dimensions.
+
+    The spatial dimensions are split into `output_size` bins. Bin `j` along an input axis of length `i`
+    covers indices `[floor(i*j/o), ceil(i*(j+1)/o))`, so adjacent bins may share input elements when the
+    lengths do not divide evenly. Every bin keeps its maximum; on ties the first (smallest flat index)
+    maximum wins, matching `max_pool2d(return_indices=True)`.
+
+    The output dtype equals the input dtype, so integer inputs produce integer outputs.
+
+    ```python exec="true" source="above" session="tensor" result="python"
+    t = Tensor([2, 2, 1, 3])
+    print(t.adaptive_max_pool(2).tolist())
+    ```
+    ```python exec="true" source="above" session="tensor" result="python"
+    t = Tensor([[1, 9, 2, 4], [7, 1, 8, 3], [4, 2, 3, 5]])
+    out, idx = t.adaptive_max_pool((2, 2), return_indices=True)
+    print(out.tolist())
+    print(idx.tolist())
+    ```
+    """
+    out_spatial = (output_size,) if isinstance(output_size, int) else tuple(output_size)
+    nsp = len(out_spatial)
+    assert nsp <= self.ndim, f"can't pool {self.shape} into {nsp} spatial dims"
+    assert all(o >= 1 for o in out_spatial), f"output sizes must be positive, got {out_spatial}"
+    in_spatial = tuple(self.shape[-nsp:])
+    prefix = self.ndim - nsp
+    windowed = self._adaptive_pool_windows(in_spatial, out_spatial, self.commit_dtype().min)
+    # window dims are the odd positions: prefix+1, prefix+3, ...
+    window_axes = tuple(prefix + 2*j + 1 for j in range(nsp))
+    pooled = windowed.max(window_axes)
+    if not return_indices: return pooled
+    # mark only real input positions so end-padding can never be selected as the max
+    valid = self.ones(in_spatial, dtype=dtypes.bool)
+    valid_windowed = valid._adaptive_pool_windows(in_spatial, out_spatial, False)
+    spatial_sz = prod(in_spatial)
+    reversed_idx = self.arange(spatial_sz, 0, -1).reshape(in_spatial)
+    idx_windowed = reversed_idx._adaptive_pool_windows(in_spatial, out_spatial, 0)
+    # output dims sit at even positions, window dims at the odd ones; keep the non-spatial prefix untouched
+    broadcast_shape = self.shape[:prefix] + tuple(pooled.shape[prefix + j//2] if j % 2 == 0 else 1 for j in range(2*nsp))
+    match = valid_windowed * windowed.eq(pooled.reshape(broadcast_shape))
+    return pooled, spatial_sz - match.where(idx_windowed, 0).max(window_axes)
+
   # winograd conv 3 kernel f(4x4,3x3) see: http://arxiv.org/abs/1509.09308
   def _apply_winograd_matrix(self, mat, dims:int) -> Self:
     # apply mat along each of the first `dims` axes: the separable transform kron(mat, ..., mat) @ self

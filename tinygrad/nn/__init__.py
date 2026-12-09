@@ -279,6 +279,25 @@ class LayerNorm2d(LayerNorm):
   """
   def __call__(self, x: Tensor) -> Tensor: return super().__call__(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
 
+class AdaptiveMaxPool2d:
+  """
+  Applies 2D adaptive max pooling over an input signal composed of several input planes.
+
+  See: `Tensor.adaptive_max_pool`
+
+  ```python exec="true" source="above" session="tensor" result="python"
+  pool = nn.AdaptiveMaxPool2d((2, 2))
+  t = Tensor.arange(16).float().reshape(1, 1, 4, 4)
+  print(pool(t).tolist())
+  ```
+  """
+  def __init__(self, output_size:tuple[int, int]|int, return_indices:bool=False):
+    self.output_size = make_tuple(output_size, 2)
+    self.return_indices = return_indices
+
+  def __call__(self, x: Tensor) -> Tensor|tuple[Tensor, Tensor]:
+    return x.adaptive_max_pool(self.output_size, return_indices=self.return_indices)
+
 class RMSNorm:
   """
   Applies Root Mean Square Normalization to input.

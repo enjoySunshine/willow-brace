@@ -2,7 +2,7 @@ import time, math, unittest, functools, warnings, sys
 import numpy as np
 import torch
 from tinygrad.helpers import getenv, DEBUG, DEV, IMAGE, Context, to_tuple
-from tinygrad import Tensor, Device, dtypes
+from tinygrad import Tensor, Device, dtypes, nn
 from tinygrad.renderer.nir import NIRRenderer
 from test.helpers import TensorTestCase, prepare_test_op
 
@@ -2237,6 +2237,89 @@ class TestOps(TensorTestCase):
         kernel_size=ksz
       ),
       forward_only=True)
+
+  def test_adaptive_max_pool_1d_tie_first(self):
+    # equal maxima: the index mark must land on the first chip, not the second
+    out, idx = Tensor([2,2,1,3], dtype=dtypes.int32).adaptive_max_pool(2, return_indices=True)
+    np.testing.assert_array_equal(out.numpy(), [2,3])
+    np.testing.assert_array_equal(idx.numpy(), [0,3])
+
+  def test_adaptive_max_pool_1d_overlap(self):
+    # 5 into 2: bins are [0,3) and [2,5), the middle 3 belongs to both bins
+    out, idx = Tensor([1,2,3,4,5], dtype=dtypes.int32).adaptive_max_pool(2, return_indices=True)
+    np.testing.assert_array_equal(out.numpy(), [3,5])
+    np.testing.assert_array_equal(idx.numpy(), [2,4])
+
+  def test_adaptive_max_pool_2d(self):
+    data = [[1,9,2,4],[7,1,8,3],[4,2,3,5]]
+    # 3x4 into 2x2: the lower output row pools rows 1 and 2, not row 2 alone (which would give 4,5)
+    out, idx = Tensor(data, dtype=dtypes.int32).adaptive_max_pool((2,2), return_indices=True)
+    np.testing.assert_array_equal(out.numpy(), [[9,8],[7,8]])
+    np.testing.assert_array_equal(idx.numpy(), [[1,6],[4,6]])
+
+  def test_adaptive_max_pool_2d_vs_torch(self):
+    helper_test_op([(4,3,11,13)],
+      lambda x: torch.nn.functional.adaptive_max_pool2d(x, (2,2)),
+      lambda x: x.adaptive_max_pool((2,2)))
+    helper_test_op([(2,1,5,5)],
+      lambda x: torch.nn.functional.adaptive_max_pool2d(x, (3,3)),
+      lambda x: x.adaptive_max_pool((3,3)))
+
+  def test_adaptive_max_pool_1d_vs_torch(self):
+    helper_test_op([(3,4,9)],
+      lambda x: torch.nn.functional.adaptive_max_pool1d(x, 2),
+      lambda x: x.adaptive_max_pool(2))
+
+  def test_adaptive_max_pool_3d_vs_torch(self):
+    helper_test_op([(2,2,5,7,6)],
+      lambda x: torch.nn.functional.adaptive_max_pool3d(x, (3,2,2)),
+      lambda x: x.adaptive_max_pool((3,2,2)), forward_only=True)
+
+  def test_adaptive_max_pool_backward_routing(self):
+    # upstream only on the top-left output: the gradient reaches just the flat index 1 (the 9)
+    x = Tensor([[1.,9.,2.,4.],[7.,1.,8.,3.],[4.,2.,3.,5.]])
+    out = x.adaptive_max_pool((2,2))
+    out.mul(Tensor([[1.,0.],[0.,0.]])).sum().backward()
+    np.testing.assert_array_equal(x.grad.numpy(), [[0.,1.,0.,0.],[0.,0.,0.,0.],[0.,0.,0.,0.]])
+
+  def test_adaptive_max_pool_backward_overlap_accumulates(self):
+    # the 8 wins both the top-right and bottom-right bin, so its gradient accumulates twice
+    x = Tensor([[1.,9.,2.,4.],[7.,1.,8.,3.],[4.,2.,3.,5.]])
+    x.adaptive_max_pool((2,2)).sum().backward()
+    np.testing.assert_array_equal(x.grad.numpy(), [[0.,1.,0.,0.],[1.,0.,2.,0.],[0.,0.,0.,0.]])
+
+  def test_adaptive_max_pool_backward_tie_split(self):
+    # 2 == 2 in the first bin: each chip gets half the upstream gradient
+    x = Tensor([2.,2.,1.,3.])
+    x.adaptive_max_pool(2).sum().backward()
+    np.testing.assert_allclose(x.grad.numpy(), [0.5,0.5,0.,1.])
+
+  def test_adaptive_max_pool_keeps_input_dtype(self):
+    # integer pooling stays integer, never floats
+    for dt in (dtypes.int32, dtypes.int64):
+      out = Tensor([1,2,3,4,5], dtype=dt).adaptive_max_pool(2)
+      assert out.dtype == dt
+      np.testing.assert_array_equal(out.numpy(), [3,5])
+
+  def test_adaptive_max_pool_index_dtype(self):
+    _, idx = Tensor([1,2,3,4,5], dtype=dtypes.int64).adaptive_max_pool(2, return_indices=True)
+    assert idx.dtype == dtypes.int32
+
+  def test_adaptive_max_pool_identity_and_global(self):
+    np.testing.assert_array_equal(Tensor([3.,1.,2.]).adaptive_max_pool(3).numpy(), [3.,1.,2.])
+    np.testing.assert_array_equal(Tensor([[1.,9.,2.,4.],[7.,1.,8.,3.],[4.,2.,3.,5.]]).adaptive_max_pool((1,1)).numpy(), [[9.]])
+
+  def test_adaptive_max_pool_padding_never_selected(self):
+    # last bin is padded; values near the dtype minimum must not be picked
+    out, idx = Tensor([-5,-3,-8,-1], dtype=dtypes.int32).adaptive_max_pool(3, return_indices=True)
+    np.testing.assert_array_equal(out.numpy(), [-3,-3,-1])
+    np.testing.assert_array_equal(idx.numpy(), [1,1,3])
+
+  def test_adaptive_max_pool_nn_layer(self):
+    layer = nn.AdaptiveMaxPool2d((2,2), return_indices=True)
+    out, idx = layer(Tensor([[[[1.,9.,2.,4.],[7.,1.,8.,3.],[4.,2.,3.,5.]]]]))
+    np.testing.assert_array_equal(out.numpy(), [[[[9.,8.],[7.,8.]]]])
+    np.testing.assert_array_equal(idx.numpy(), [[[[1,6],[4,6]]]])
 
   def test_avg_pool2d_asymmetric_padding(self):
     shape = (32,2,11,28)
